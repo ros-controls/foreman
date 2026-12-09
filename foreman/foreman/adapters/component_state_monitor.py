@@ -1,14 +1,23 @@
-from typing import Dict, List
+import threading
+import time
+from typing import Dict, List, Optional
 
 from controller_manager_msgs.msg import ControllerManagerActivity
 from lifecycle_msgs.msg import TransitionEvent
 from lifecycle_msgs.srv import GetState
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.event_handler import QoSSubscriptionMatchedInfo, SubscriptionEventCallbacks
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.task import Future
 
 from foreman.engine import ForemanEngine
 from foreman.types import Component, ComponentType, ForemanErrorCategory, LifecycleState
+
+# Period of the timer that sends get_state/ again while the initial state is missing.
+GET_STATE_RETRY_PERIOD_S = 0.5
+# A get_state/ request without response after this time is dropped and sent again.
+GET_STATE_TIMEOUT_S = 2.0
 
 
 class ComponentStateMonitor:
@@ -21,7 +30,9 @@ class ComponentStateMonitor:
 
     Lifecycle node discovery and death detection uses the QpS "matched event" on the
     transition_event topic. When the publisher appears (node started), we call
-    get_state/ service once for initial state. When it disappears (node died), we mark FINALIZED.
+    get_state/ service for initial state. The publisher can match before the service is
+    discovered, so the call is sent again until a response arrives or a transition event gives
+    the state. When the publisher disappears (node died), we mark FINALIZED.
     https://docs.ros.org/en/rolling/Concepts/Intermediate/About-Quality-of-Service-Settings.html#matched-events
     """
 
@@ -60,6 +71,13 @@ class ComponentStateMonitor:
 
         # --- Lifecycle node monitoring ---
         self._lc_node_get_state_clients: Dict[str, object] = {}
+        # Initial state is missing for these nodes.
+        self._lc_get_state_pending: Dict[str, bool] = {n: False for n in lifecycle_nodes}
+        self._lc_get_state_futures: Dict[str, Optional[Future]] = {
+            n: None for n in lifecycle_nodes
+        }
+        self._lc_get_state_sent_at: Dict[str, float] = {n: 0.0 for n in lifecycle_nodes}
+        self._lc_get_state_lock = threading.Lock()
 
         for lc_node_name in lifecycle_nodes:
             self._lc_node_get_state_clients[lc_node_name] = self._node.create_client(
@@ -87,6 +105,11 @@ class ComponentStateMonitor:
             )
 
         if lifecycle_nodes:
+            self._get_state_retry_timer = self._node.create_timer(
+                GET_STATE_RETRY_PERIOD_S,
+                self._retry_get_state_callback,
+                callback_group=MutuallyExclusiveCallbackGroup(),
+            )
             self._node.get_logger().info(
                 f"{self._logger_prefix} Monitoring lifecycle nodes: {lifecycle_nodes}"
             )
@@ -125,11 +148,14 @@ class ComponentStateMonitor:
         if info.current_count > 0 and not self._lc_nodes_alive[name]:
             # node appeared, get initial state
             self._lc_nodes_alive[name] = True
+            with self._lc_get_state_lock:
+                self._lc_get_state_pending[name] = True
             self._lifecycle_call_get_state(name)
 
         elif info.current_count == 0 and self._lc_nodes_alive[name]:
             # node disappeared, crashed
             self._lc_nodes_alive[name] = False
+            self._lifecycle_drop_get_state(name)
             self._lc_components[name] = Component(
                 name=name,
                 component_type=ComponentType.LIFECYCLE_NODE,
@@ -140,34 +166,88 @@ class ComponentStateMonitor:
             )
             self._push_merged_state()
 
+    def _retry_get_state_callback(self):
+        """Timer: send get_state/ again for nodes without initial state."""
+        for name in self._lc_get_state_pending:
+            self._lifecycle_call_get_state(name)
+
     def _lifecycle_call_get_state(self, name: str):
-        """One-shot async call to /<node>/get_state for initial state on discovery."""
+        """Send /<node>/get_state if the initial state is missing and no request is in flight."""
         client = self._lc_node_get_state_clients[name]
-        future = client.call_async(GetState.Request())
+        with self._lc_get_state_lock:
+            if not self._lc_get_state_pending[name]:
+                return
+
+            future = self._lc_get_state_futures[name]
+            now = time.monotonic()
+            if future is not None:
+                if (
+                    not future.done()
+                    and now - self._lc_get_state_sent_at[name] < GET_STATE_TIMEOUT_S
+                ):
+                    return
+                if not future.done():
+                    self._node.get_logger().warning(
+                        f"{self._logger_prefix} No get_state response from '{name}' "
+                        f"after {GET_STATE_TIMEOUT_S} s. Sending again."
+                    )
+                    client.remove_pending_request(future)
+                self._lc_get_state_futures[name] = None
+
+            if not client.service_is_ready():
+                return
+
+            future = client.call_async(GetState.Request())
+            self._lc_get_state_futures[name] = future
+            self._lc_get_state_sent_at[name] = now
+
+        # outside the lock: rclpy calls the callback directly if the future is already done
         # TODO: we can maybe use add_done_callback in node.py as well, for ease of use, now that we learned about it?
         future.add_done_callback(lambda f: self._on_lifecycle_get_state_response(name, f))
 
-    def _on_lifecycle_get_state_response(self, name: str, future):
-        try:
-            response = future.result()
-            state = LifecycleState(response.current_state.id)
-            self._lc_components[name] = Component(
-                name=name, component_type=ComponentType.LIFECYCLE_NODE, lifecycle_state=state
-            )
-            self._node.get_logger().info(
-                f"{self._logger_prefix} Lifecycle node '{name}' discovered. State: {state.name}"
-            )
-            self._push_merged_state()
+    def _lifecycle_drop_get_state(self, name: str):
+        """Stop waiting for the initial state of a node."""
+        with self._lc_get_state_lock:
+            self._lc_get_state_pending[name] = False
+            future = self._lc_get_state_futures[name]
+            if future is not None and not future.done():
+                self._lc_node_get_state_clients[name].remove_pending_request(future)
+            self._lc_get_state_futures[name] = None
 
-        except Exception as e:
-            self._node.get_logger().warning(
-                f"{self._logger_prefix} Failed to get state for '{name}': {e}"
-            )
+    def _on_lifecycle_get_state_response(self, name: str, future: Future):
+        with self._lc_get_state_lock:
+            if (
+                future is not self._lc_get_state_futures[name]
+                or not self._lc_get_state_pending[name]
+            ):
+                # outdated request: sent again, node disconnected, or state already known
+                return
+            self._lc_get_state_futures[name] = None
+            try:
+                response = future.result()
+                state = LifecycleState(response.current_state.id)
+            except Exception as e:
+                # the retry timer sends the request again
+                self._node.get_logger().warning(
+                    f"{self._logger_prefix} Failed to get state for '{name}': {e}"
+                )
+                return
+            self._lc_get_state_pending[name] = False
+
+        self._lc_components[name] = Component(
+            name=name, component_type=ComponentType.LIFECYCLE_NODE, lifecycle_state=state
+        )
+        self._node.get_logger().info(
+            f"{self._logger_prefix} Lifecycle node '{name}' discovered. State: {state.name}"
+        )
+        self._push_merged_state()
 
     def _lifecycle_transition_event_callback(self, name: str, msg: TransitionEvent):
         """Reactive state update from /<node>/transition_event."""
         try:
             new_state = LifecycleState(msg.goal_state.id)
+            # a transition event gives the current state, get_state/ is not needed anymore
+            self._lifecycle_drop_get_state(name)
             self._lc_components[name] = Component(
                 name=name, component_type=ComponentType.LIFECYCLE_NODE, lifecycle_state=new_state
             )
